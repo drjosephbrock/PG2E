@@ -67,6 +67,7 @@
 //  static work arrays and is not thread safe). See convertRun().
 // =============================================================================
 
+#include <cassert>  // some Mutation++ headers use assert without including it
 #include "mutation++.h"
 #include "GlobalOptions.h"
 #include <hdf5.h>
@@ -326,6 +327,11 @@ public:
         const double mwPG = (S.mw > 0) ? S.mw * 1.0e-3 : 1.0 / (S.yN2 / MN2 + yO2 / MO2);
         Rpg  = Mutation::RU / mwPG;
         cvPG = Rpg / (S.gamma - 1.0);
+        // e_eq(T_pg) >= target is guaranteed only if cv_pg <= 5/2 R of the frozen
+        // air (translation + rotation, a lower bound on the real cv above Tref).
+        // A larger cv_pg (smaller --gamma or --mw) needs the bracket widened.
+        const double RairF = Mutation::RU * (S.yN2 / MN2 + yO2 / MO2);
+        bracketSafe = cvPG <= 2.5 * RairF * (1.0 + 1.0e-12);
 
         // Frozen air species densities per unit density
         Yfrozen.assign(ns, 0.0);
@@ -430,6 +436,15 @@ private:
         const double eScale  = std::abs(eT) + 1.0e5;   // J/kg
         const double etol    = 1.0e-9;
         double lo = 150.0, hi = std::max(Tpg, lo + 1.0);
+        for (int i = 0; !bracketSafe; ++i) {  // widen hi until e_eq(hi) >= eT
+            equilRhoT(rho, hi, 1.0e-6);
+            if (eq->mixtureEnergyMass() >= eT) break;
+            if (i == 20)
+                throw std::runtime_error("(rho,e) equilibrium: no upper bracket below T=" +
+                                         std::to_string(hi) + " (check --gamma / --mw)");
+            lo = hi;
+            hi *= 1.5;
+        }
 
         double T = std::min(std::max(lastTRatio * Tpg, lo), hi);
         double fbest = 1e300, Tbest = T;
@@ -515,6 +530,7 @@ private:
     std::vector<int> map;  // US3D index -> Mutation++ index
     std::vector<double> Yfrozen, work, rhosM, Ybuf, rsF;  // per-thread scratch
     double Rpg = 0, cvPG = 0, eRef = 0;
+    bool bracketSafe = true;  // see constructor
     double lastTRatio = 0.5, lastPFactor = 1.0;  // warm starts (per thread)
 };
 
@@ -540,12 +556,14 @@ struct InCols {
 //      (dynamic load balancing, since hot-shock cells cost more than freestream).
 // ----------------------------------------------------------------------------
 static int defaultWorkers() {
+#ifdef __linux__
     cpu_set_t set;
     if (sched_getaffinity(0, sizeof(set), &set) == 0) {  // respects Slurm/cgroup cpusets
         int n = CPU_COUNT(&set);
         if (n > 0) return n;
     }
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);  // macOS has no affinity masks
     return n > 0 ? (int)n : 1;
 }
 
@@ -554,6 +572,7 @@ struct SharedCtl {                 // lives in shared memory
     std::atomic<long> done;        // rows finished
     std::atomic<long> nfail;       // rows that threw
     std::atomic<int>  errClaimed;  // first failing row writes errMsg
+    std::atomic<long> nzero;       // rows with rho <= 0 or T <= 0 (written as zeros)
     char errMsg[1024];
 };
 
@@ -599,7 +618,7 @@ static void convertRun(hid_t runIn, hid_t runOut, const InCols& c,
     double* outB = sharedAlloc<double>(nrB * nbv);
     SharedCtl* ctl = sharedAlloc<SharedCtl>(1);
     new (ctl) SharedCtl();
-    ctl->next = 0; ctl->done = 0; ctl->nfail = 0; ctl->errClaimed = 0; ctl->errMsg[0] = 0;
+    ctl->next = 0; ctl->done = 0; ctl->nfail = 0; ctl->nzero = 0; ctl->errClaimed = 0; ctl->errMsg[0] = 0;
 
     auto work = [&]() {
         Converter conv(S);  // this process's own Mutation++ mixtures
@@ -608,6 +627,8 @@ static void convertRun(hid_t runIn, hid_t runOut, const InCols& c,
             if (k0 >= nTot) break;
             const long k1 = std::min(nTot, k0 + chunk);
             for (long k = k0; k < k1; ++k) {
+                const double* row = (k < nI) ? &inI[k * ncI] : &inB[(k - nI) * ncB];
+                if (!(row[c.rho] > 0.0) || !(row[c.T] > 0.0)) ctl->nzero.fetch_add(1);
                 try {
                     if (k < nI) {
                         const double* a = &inI[k * ncI];
@@ -711,6 +732,10 @@ static void convertRun(hid_t runIn, hid_t runOut, const InCols& c,
     }
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
+    if (ctl->nzero.load() > 0)
+        std::fprintf(stderr, "  warning: %ld row(s) with rho <= 0 or T <= 0 written as zeros\n",
+                     ctl->nzero.load());
+
     std::string err;
     if (crashed || ctl->done.load() != nTot)
         err = "worker process(es) died; " + std::to_string(ctl->done.load()) + "/" +
@@ -790,7 +815,10 @@ static Settings parseArgs(int argc, char** argv) {
         else if (a == "--gas")     S.gas = next();
         else if (a == "--yn2")     S.yN2 = std::stod(next());
         else if (a == "--gamma")   S.gamma = std::stod(next());
-        else if (a == "--mw")      S.mw = std::stod(next());
+        else if (a == "--mw") {
+            S.mw = std::stod(next());
+            if (S.mw <= 0.0) throw std::runtime_error("--mw must be > 0");
+        }
         else if (a == "--tref")    S.Tref = std::stod(next());
         else if (a == "--tfrozen") S.Tfrozen = std::stod(next());
         else if (a == "--mpp-data") S.mppData = next();
@@ -807,10 +835,15 @@ static Settings parseArgs(int argc, char** argv) {
         else throw std::runtime_error("too many positional arguments");
     }
     if (S.yN2 <= 0.0 || S.yN2 >= 1.0) throw std::runtime_error("--yn2 must be in (0,1)");
+    if (!(S.gamma > 1.0)) throw std::runtime_error("--gamma must be > 1");
+    if (!(S.Tref > 0.0)) throw std::runtime_error("--tref must be > 0");
+    if (!(S.Tfrozen >= 0.0)) throw std::runtime_error("--tfrozen must be >= 0");
+    if (S.in == S.out) throw std::runtime_error("input and output must be different files");
     return S;
 }
 
 int main(int argc, char** argv) {
+    std::string outCreated;  // removed on failure so no half-written file is left
     try {
         Settings S = parseArgs(argc, argv);
         H5Eset_auto2(H5E_DEFAULT, NULL, NULL);  // we check return codes ourselves
@@ -826,12 +859,20 @@ int main(int argc, char** argv) {
         std::printf("  worker processes: %d\n", nWorkers);
 
         H5Handle fin(H5Fopen(S.in.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+        struct stat si, so;  // catches ./a.h5 vs a.h5, symlinks, hard links
+        if (stat(S.in.c_str(), &si) == 0 && stat(S.out.c_str(), &so) == 0 &&
+            si.st_dev == so.st_dev && si.st_ino == so.st_ino)
+            throw std::runtime_error("input and output are the same file");
         H5Handle fout(H5Fcreate(S.out.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT), H5Fclose);
+        outCreated = S.out;
 
         // ---- read input variable names ----
         H5Handle solverIn(H5Gopen2(fin, "/info/solver", H5P_DEFAULT), H5Gclose);
         auto sv = readStringDataset(solverIn, "svnames");
         auto bv = readStringDataset(solverIn, "bvnames");
+        // boundary rows are indexed with svnames column numbers
+        if (bv.size() < sv.size() || !std::equal(sv.begin(), sv.end(), bv.begin()))
+            throw std::runtime_error("bvnames does not start with svnames");
 
         int nrhos = 0;
         for (auto& n : sv) if (n.rfind("rhos", 0) == 0) ++nrhos;
@@ -926,6 +967,9 @@ int main(int argc, char** argv) {
         return 0;
     } catch (std::exception& e) {
         std::fprintf(stderr, "pg2equil error: %s\n", e.what());
+        // HDF5 handles are already closed by unwinding when we get here
+        if (!outCreated.empty() && std::remove(outCreated.c_str()) == 0)
+            std::fprintf(stderr, "  removed incomplete %s\n", outCreated.c_str());
         return 1;
     }
 }
